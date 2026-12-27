@@ -69,6 +69,9 @@ printf '%s\n%s\n' "$SMBPW" "$SMBPW" | chroot "$R" smbpasswd -s -a nas >/dev/null
 chroot "$R" systemctl enable serial-getty@ttyS0.service ssh.service sshd-keygen.service chrony.service rsync.service smartmontools.service \
   nftables.service nas-status.service mdmonitor.service smbd.service wsdd2.service btrfs-scrub-data.timer >/dev/null 2>&1 || true
 # NetBIOS stays off (wsdd2 does discovery and names); no AD domain controller
+chroot "$R" systemctl enable zt-panel.service >/dev/null
+# DLNA queda apagado hasta activarlo en el panel
+chroot "$R" systemctl disable minidlna.service >/dev/null 2>&1
 chroot "$R" systemctl disable nmbd.service samba-ad-dc.service >/dev/null 2>&1 || true
 chroot "$R" systemctl mask samba-ad-dc.service >/dev/null 2>&1 || true
 chroot "$R" systemctl disable apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true

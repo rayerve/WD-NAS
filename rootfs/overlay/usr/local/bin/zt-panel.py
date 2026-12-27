@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Panel ZolutionsTIC: usuarios, carpetas, permisos, Tailscale, DLNA, OneDrive, papelera y registro.
+Solo biblioteca estandar. HTTPS en el puerto 8443; el firewall lo limita a la red local y a tailscale0.
+Los comandos se ejecutan sin shell y las claves viajan por stdin. Restablecer la clave: rm /etc/zt-panel/admin.json"""
+import grp, hashlib, hmac, html, http.cookies, ipaddress, json, os, pwd, re, secrets, shutil, ssl, subprocess
+import threading, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse, quote
+
+ETC = os.environ.get("ZT_ETC", "/etc")
+DATA = os.environ.get("ZT_DATA", "/srv/data")
+PORT = int(os.environ.get("ZT_PORT", "8443"))
+TLS = not os.environ.get("ZT_NOTLS")
+CONF = ETC + "/zt-panel"
+SMB = ETC + "/samba/panel-shares.conf"
+GROUP = "ztnas"
+USER_RE = re.compile(r"[a-z][a-z0-9_-]{1,30}")
+SHARE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,29}")
+RESERVED = {"global", "homes", "printers", "shares"}
+LOCK = threading.RLock()
+BACKUP_LOCK = threading.Lock()
+SESSIONS, FAILS = {}, {}
+e = html.escape
+
+class Bad(Exception):
+    pass
+
+def run(cmd, inp=None, timeout=30, check=True):
+    try:
+        p = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        if check:
+            raise Bad("No se pudo ejecutar %s: %s" % (cmd[0], ex))
+        return ""
+    if check and p.returncode:
+        raise Bad("%s: %s" % (cmd[0], (p.stderr or p.stdout).strip()[-300:]))
+    return p.stdout
+
+def load(name, default):
+    try:
+        with open("%s/%s.json" % (CONF, name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+def write(path, text, mode=0o600):
+    tmp = path + ".tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+def save(name, value):
+    write("%s/%s.json" % (CONF, name), json.dumps(value, indent=1))
+
+def pwhash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 60000).hex()
+
+def check_password(pw):
+    if len(pw) < 8 or any(c in pw for c in "\r\n\0"):
+        raise Bad("La clave debe tener 8 caracteres o más.")
+    return pw
+
+# ---------- usuarios y carpetas ----------
+def users():
+    try:
+        return sorted(grp.getgrnam(GROUP).gr_mem)
+    except KeyError:
+        return []
+
+def set_smb_password(name, pw):
+    run(["smbpasswd", "-s", "-a", name], inp="%s\n%s\n" % (pw, pw))
+
+def add_user(name, pw):
+    if not USER_RE.fullmatch(name):
+        raise Bad("Usuario: 2 a 31 letras minúsculas, números, - o _, empezando por letra.")
+    check_password(pw)
+    try:
+        pwd.getpwnam(name)
+        raise Bad("Ese nombre ya existe.")
+    except KeyError:
+        pass
+    run(["groupadd", "-f", GROUP])
+    run(["useradd", "-M", "-d", "/nonexistent", "-s", "/usr/sbin/nologin", "-G", GROUP, name])
+    try:
+        set_smb_password(name, pw)
+    except Bad:
+        run(["userdel", name], check=False)
+        raise
+
+def managed(name):
+    if name not in users():
+        raise Bad("Usuario desconocido.")
+    return name
+
+def del_user(name):
+    managed(name)
+    shares = load("shares", {})
+    for s in shares.values():
+        s.pop(name, None)
+    apply_shares(shares)
+    run(["smbpasswd", "-x", name], check=False)
+    run(["userdel", name])
+
+def share_path(name):
+    return "%s/carpetas/%s" % (DATA, name)
+
+def smb_config(shares):
+    out = ["# Generado por zt-panel. No editar a mano."]
+    for name, perms in sorted(shares.items()):
+        out += ["", "[%s]" % name, "   path = %s" % share_path(name), "   browseable = yes"]
+        if not perms:  # sin "valid users" Samba dejaria entrar a todos
+            out.append("   available = no")
+            continue
+        writers = sorted(u for u, p in perms.items() if p == "rw")
+        out += ["   valid users = %s" % " ".join(sorted(perms)), "   read only = yes"]
+        if writers:
+            out.append("   write list = %s" % " ".join(writers))
+        out += ["   force user = root", "   force group = root", "   create mask = 0664", "   directory mask = 0775",
+                "   vfs objects = catia fruit streams_xattr recycle full_audit",
+                "   recycle:repository = .papelera/%U", "   recycle:keeptree = yes", "   recycle:versions = yes",
+                "   recycle:touch = yes", "   full_audit:prefix = %u|%I|%S",
+                "   full_audit:success = connect mkdirat renameat unlinkat", "   full_audit:failure = none",
+                "   full_audit:syslog = true"]
+    return "\n".join(out) + "\n"
+
+def apply_shares(shares):
+    write(SMB, smb_config(shares), 0o644)
+    save("shares", shares)
+    run(["smbcontrol", "all", "reload-config"], check=False)
+
+def add_share(name):
+    name = name.strip()
+    shares = load("shares", {})
+    if not SHARE_RE.fullmatch(name) or name.lower() in RESERVED:
+        raise Bad("Nombre de carpeta no válido (letras sin tilde, números, espacio, - o _).")
+    if name.lower() in (s.lower() for s in shares):
+        raise Bad("Esa carpeta ya existe.")
+    os.makedirs(share_path(name), exist_ok=True)
+    for p in (os.path.dirname(share_path(name)), share_path(name)):
+        os.chmod(p, 0o775)  # minidlna (sin privilegios) debe poder leer
+    shares[name] = {}
+    apply_shares(shares)
+
+def known_share(name):
+    if name not in load("shares", {}):
+        raise Bad("Carpeta desconocida.")
+    return name
+
+def set_perms(name, form):
+    known_share(name)
+    shares = load("shares", {})
+    shares[name] = {u: form["p_" + u] for u in users() if form.get("p_" + u) in ("r", "rw")}
+    apply_shares(shares)
+
+# ---------- papelera ----------
+def trash_items(limit=200):
+    items = []
+    for share in load("shares", {}):
+        top = share_path(share) + "/.papelera"
+        for root, _, files in os.walk(top):
+            for f in files:
+                items.append((share, os.path.relpath(os.path.join(root, f), top)))
+                if len(items) >= limit:
+                    return items
+    return items
+
+def restore(share, rel):
+    base = os.path.realpath(share_path(known_share(share)))
+    bin_ = base + "/.papelera"
+    src = os.path.realpath(os.path.join(bin_, rel))
+    parts = os.path.relpath(src, bin_).split(os.sep)
+    if not src.startswith(bin_ + os.sep) or len(parts) < 2 or not os.path.isfile(src):
+        raise Bad("Archivo no encontrado en la papelera.")
+    dst = os.path.realpath(os.path.join(base, *parts[1:]))  # parts[0] es el usuario
+    if not dst.startswith(base + os.sep):
+        raise Bad("Ruta no válida.")
+    if os.path.exists(dst):
+        raise Bad("Ya existe un archivo con ese nombre en el destino.")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.rename(src, dst)
+
+# ---------- servicios ----------
+def tailscale():
+    try:
+        return json.loads(run(["tailscale", "status", "--json"], check=False) or "{}")
+    except ValueError:
+        return {}
+
+def set_dlna(share):
+    if share:
+        known_share(share)
+        write(ETC + "/minidlna.conf", "media_dir=%s\nfriendly_name=NAS ZolutionsTIC\ndb_dir=/var/cache/minidlna\n"
+              "log_dir=/var/log/minidlna\nnetwork_interface=eth0\nport=8200\ninotify=yes\n" % share_path(share), 0o644)
+        os.makedirs(share_path(share), exist_ok=True)
+        run(["systemctl", "enable", "minidlna"])
+        run(["systemctl", "restart", "minidlna"])
+    else:
+        run(["systemctl", "disable", "--now", "minidlna"])
+    save("dlna", {"share": share})
+
+def set_rclone(text):
+    allowed = {"type", "token", "drive_id", "drive_type", "client_id", "client_secret", "region"}
+    found = {}
+    for line in text.strip().splitlines():
+        line = line.strip()
+        if not line or line == "[onedrive]":
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key.strip() not in allowed:
+            raise Bad("Línea no reconocida. Pega solo la sección [onedrive] de 'rclone config show onedrive'.")
+        found[key.strip()] = value.strip()
+    if found.get("type") != "onedrive" or not found.get("token") or not found.get("drive_id"):
+        raise Bad("Faltan type = onedrive, token o drive_id.")
+    write(CONF + "/rclone.conf", "[onedrive]\n" + "".join("%s = %s\n" % kv for kv in found.items()))
+
+def backup():
+    if not BACKUP_LOCK.acquire(blocking=False):
+        return
+    try:
+        cfg, errors = load("backup", {}), []
+        for share in cfg.get("folders", []):
+            if share not in load("shares", {}):
+                continue
+            try:  # "copy" nunca borra en el destino
+                run(["rclone", "--config", CONF + "/rclone.conf", "copy", share_path(share),
+                     "onedrive:Respaldo-NAS/" + share, "--exclude", "/.papelera/**", "--transfers", "1",
+                     "--checkers", "2", "--buffer-size", "4M", "--use-mmap"], timeout=20 * 3600)
+            except Bad as ex:
+                errors.append("%s: %s" % (share, ex))
+        with LOCK:
+            save("result", {"when": time.strftime("%d/%m/%Y %H:%M"), "text": "; ".join(errors) or "Correcto"})
+    finally:
+        BACKUP_LOCK.release()
+
+def scheduler():
+    done = None
+    while True:
+        time.sleep(30)
+        cfg, now = load("backup", {}), time.localtime()
+        if cfg.get("enabled") and now.tm_hour == cfg.get("hour") and done != now.tm_yday:
+            done = now.tm_yday
+            backup()
+
+# ---------- HTML ----------
+CSS = """:root{--brand:#2F529D;--green:#0D5F2D}*{box-sizing:border-box}
+body{margin:0;font:15px Inter,"Segoe UI",system-ui,sans-serif;background:#f4f5f7;color:#1c2430}
+header{background:var(--brand);color:#fff;padding:14px 20px;font-weight:700;font-size:18px}
+nav{background:#142A4B;padding:0 12px;display:flex;flex-wrap:wrap}nav a{color:#fff;padding:10px 12px;text-decoration:none}
+nav a.on{border-bottom:3px solid #4BB8DE}main{max-width:860px;margin:0 auto;padding:16px}
+section{background:#fff;border:1px solid #e1e4ea;border-radius:8px;padding:16px;margin-bottom:14px;overflow-x:auto}
+h2{margin:0 0 12px;font-size:16px;color:var(--brand)}table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:6px 8px;border-bottom:1px solid #eee}
+input,select,textarea,button{font:inherit;padding:7px 9px;border:1px solid #c6ccd6;border-radius:6px;max-width:100%}
+textarea{width:100%;height:120px}button{background:var(--brand);color:#fff;border:0;cursor:pointer}
+button.g{background:var(--green)}button.d{background:#a32b2b}form{display:inline-block;margin:2px 0}
+.msg{padding:10px 14px;border-radius:6px;background:#e6f2ea;margin-bottom:14px}.err{background:#fbe9e9}"""
+TABS = [("/", "Estado"), ("/usuarios", "Usuarios"), ("/carpetas", "Carpetas"), ("/servicios", "Tailscale y DLNA"),
+        ("/respaldo", "OneDrive"), ("/papelera", "Papelera"), ("/registro", "Registro")]
+
+def page(body, path="", msg="", err=False, nav=True):
+    links = "".join('<a href="%s"%s>%s</a>' % (p, ' class="on"' if p == path else "", t) for p, t in TABS)
+    note = '<div class="msg%s">%s</div>' % (" err" if err else "", e(msg)) if msg else ""
+    return ('<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            "<title>NAS ZolutionsTIC</title><style>%s</style><header>ZolutionsTIC · NAS</header>%s<main>%s%s</main>"
+            % (CSS, "<nav>%s</nav>" % links if nav else "", note, body))
+
+def form(csrf, action, inner, button, cls="", confirm=""):
+    ask = ' onsubmit="return confirm(\'%s\')"' % confirm if confirm else ""
+    return ('<form method="post" action="%s"%s><input type="hidden" name="csrf" value="%s">%s <button class="%s">%s</button>'
+            "</form>" % (action, ask, csrf, inner, cls, button))
+
+def hidden(name, value):
+    return '<input type="hidden" name="%s" value="%s">' % (name, e(value))
+
+def section(title, inner):
+    return "<section><h2>%s</h2>%s</section>" % (title, inner)
+
+def options(values, selected):
+    return "".join('<option value="%s"%s>%s</option>' % (e(str(v)), " selected" if v == selected else "", e(t))
+                   for v, t in values)
+
+PASS = '<input type="password" name="password" placeholder="Clave (mín. 8)" required minlength="8">'
+
+def view(path, c):
+    shares = load("shares", {})
+    if path == "/":
+        du = shutil.disk_usage(DATA)
+        smart = run(["smartctl", "-H", "-A", "/dev/sda"], check=False)
+        temp = re.search(r"Temperature_Celsius.*?-\s+(\d+)", smart)
+        health = "Correcta" if "PASSED" in smart else "Revisar"
+        rows = [("Libre", "%.2f TB de %.2f TB" % (du.free / 1e12, du.total / 1e12)), ("Salud del disco", health),
+                ("Temperatura", temp.group(1) + " °C" if temp else "—")]
+        return section("Estado del NAS", "<table>%s</table>" % "".join("<tr><th>%s<td>%s" % r for r in rows)) + section(
+            "Energía", form(c, "/reboot", "", "Reiniciar", "", "¿Reiniciar el NAS?") + " " +
+            form(c, "/poweroff", "", "Apagar", "d", "¿Apagar el NAS? Tendrás que encenderlo a mano."))
+    if path == "/usuarios":
+        rows = "".join("<tr><th>%s<td>%s<td>%s" % (e(u),
+                       form(c, "/user/password", hidden("name", u) + PASS, "Cambiar clave"),
+                       form(c, "/user/delete", hidden("name", u), "Eliminar", "d", "¿Eliminar el usuario? Sus archivos se conservan."))
+                       for u in users())
+        return section("Nuevo usuario", form(c, "/user/add", '<input name="name" placeholder="usuario" required> ' + PASS,
+                       "Crear", "g")) + section("Usuarios", "<table>%s</table>" % rows if rows else "Aún no hay usuarios.")
+    if path == "/carpetas":
+        out = section("Nueva carpeta", form(c, "/share/add", '<input name="name" placeholder="Nombre" required>', "Crear", "g"))
+        for name, perms in sorted(shares.items()):
+            rows = "".join('<tr><th>%s<td><select name="p_%s">%s</select>' % (e(u), e(u), options(
+                [("", "Sin acceso"), ("r", "Solo lectura"), ("rw", "Lectura y escritura")], perms.get(u, ""))) for u in users())
+            out += section(e(name), form(c, "/share/perms", hidden("name", name) + "<table>%s</table>" % rows,
+                           "Guardar permisos") + " " + form(c, "/share/delete", hidden("name", name),
+                           "Dejar de compartir", "d", "¿Dejar de compartir? Los archivos no se borran."))
+        return out
+    if path == "/servicios":
+        ts = tailscale()
+        state, url = ts.get("BackendState", "No disponible"), ts.get("AuthURL", "")
+        ips = ", ".join((ts.get("Self") or {}).get("TailscaleIPs") or [])
+        body = "<p>Estado: <b>%s</b> %s</p>" % (e(state), e(ips) if state == "Running" else "")
+        if url.startswith("https://"):
+            body += '<p><a href="%s" target="_blank" rel="noopener">Vincular este NAS a tu cuenta</a></p>' % e(url)
+        body += form(c, "/ts/up", "", "Activar", "g") + " " + form(c, "/ts/down", "", "Desactivar", "d", "¿Desactivar Tailscale?")
+        body += " " + form(c, "/ts/logout", "", "Cerrar sesión", "d", "¿Desvincular este NAS de la cuenta?")
+        cur = load("dlna", {}).get("share", "")
+        dl = form(c, "/dlna", '<select name="share">%s</select>' % options(
+            [("", "Apagado")] + [(s, s) for s in sorted(shares)], cur), "Aplicar")
+        return section("Tailscale (acceso remoto)", body) + section(
+            "Multimedia (DLNA)", "<p>Cualquier equipo de tu red local podrá ver la carpeta elegida, sin clave.</p>" + dl)
+    if path == "/respaldo":
+        cfg, res = load("backup", {}), load("result", {})
+        linked = os.path.exists(CONF + "/rclone.conf")
+        boxes = "".join('<label><input type="checkbox" name="f_%s"%s> %s</label> ' % (e(s),
+                        " checked" if s in cfg.get("folders", []) else "", e(s)) for s in sorted(shares))
+        sched = (boxes or "Crea primero una carpeta.") + '<p><label><input type="checkbox" name="enabled"%s> Copiar cada día a las</label> <select name="hour">%s</select></p>' % (
+            " checked" if cfg.get("enabled") else "", options([(h, "%02d:00" % h) for h in range(24)], cfg.get("hour", 2)))
+        status = "En curso…" if BACKUP_LOCK.locked() else "%s · %s" % (res.get("when", "nunca"), res.get("text", ""))
+        return (section("Cuenta de OneDrive: " + ("vinculada" if linked else "sin vincular"),
+                "<p>En tu PC ejecuta <code>rclone config</code>, crea un remoto llamado <code>onedrive</code> y pega aquí la salida de <code>rclone config show onedrive</code>.</p>"
+                + form(c, "/backup/link", '<textarea name="text" required></textarea>', "Vincular")) +
+                section("Qué copiar", form(c, "/backup/save", sched, "Guardar")) +
+                section("Último respaldo", e(status) + "<p>" + form(c, "/backup/run", "", "Copiar ahora", "g") +
+                        "</p><p>La hora del NAS es %s. La copia no borra nada en OneDrive.</p>" % time.strftime("%H:%M %Z")))
+    if path == "/papelera":
+        rows = "".join("<tr><td>%s<td>%s<td>%s" % (e(s), e(r), form(c, "/trash/restore", hidden("share", s) + hidden("rel", r),
+                       "Restaurar")) for s, r in trash_items())
+        empty = " ".join(form(c, "/trash/empty", hidden("share", s), "Vaciar " + e(s), "d",
+                         "¿Borrar definitivamente esta papelera?") for s in sorted(shares))
+        return section("Archivos borrados (máx. 200)", "<table>%s</table>" % rows if rows else "La papelera está vacía.") + section("Vaciar", empty or "—")
+    if path == "/registro":
+        now = run(["smbstatus", "-b"], check=False)
+        log = run(["journalctl", "-t", "smbd_audit", "-n", "150", "-r", "--no-pager", "-o", "short"], check=False)
+        return section("Conectados ahora", "<pre>%s</pre>" % e(now or "Nadie")) + section(
+            "Actividad (usuario | IP | carpeta | acción)", "<pre>%s</pre>" % e(log or "Sin registros"))
+    return None
+
+def action(path, f, ip):
+    name = f.get("name", "")
+    if path == "/user/add":
+        add_user(name.strip(), f.get("password", "")); return "/usuarios", "Usuario creado."
+    if path == "/user/password":
+        set_smb_password(managed(name), check_password(f.get("password", ""))); return "/usuarios", "Clave cambiada."
+    if path == "/user/delete":
+        del_user(name); return "/usuarios", "Usuario eliminado."
+    if path == "/share/add":
+        add_share(name); return "/carpetas", "Carpeta creada. Asigna sus permisos."
+    if path == "/share/perms":
+        set_perms(name, f); return "/carpetas", "Permisos guardados."
+    if path == "/share/delete":
+        known_share(name)
+        if load("dlna", {}).get("share") == name:
+            set_dlna("")
+        shares = load("shares", {}); del shares[name]; apply_shares(shares)
+        return "/carpetas", "Ya no se comparte. Los archivos siguen en el disco."
+    if path == "/ts/up":
+        subprocess.Popen(["tailscale", "up", "--netfilter-mode=off"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(3); return "/servicios", "Activando. Si aparece un enlace, ábrelo para vincular."
+    if path in ("/ts/down", "/ts/logout"):
+        if ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10"):
+            raise Bad("Estás conectado por Tailscale: desactívalo desde la red local.")
+        run(["tailscale", path[4:]]); return "/servicios", "Listo."
+    if path == "/dlna":
+        set_dlna(f.get("share", "")); return "/servicios", "Multimedia actualizado."
+    if path == "/backup/link":
+        set_rclone(f.get("text", "")); return "/respaldo", "Cuenta vinculada."
+    if path == "/backup/save":
+        hour = f.get("hour", "2")
+        if hour not in map(str, range(24)):
+            raise Bad("Hora no válida.")
+        save("backup", {"enabled": "enabled" in f, "hour": int(hour),
+                        "folders": [s for s in load("shares", {}) if "f_" + s in f]})
+        return "/respaldo", "Programación guardada."
+    if path == "/backup/run":
+        if not os.path.exists(CONF + "/rclone.conf") or not load("backup", {}).get("folders"):
+            raise Bad("Vincula la cuenta y guarda al menos una carpeta.")
+        threading.Thread(target=backup, daemon=True).start(); time.sleep(1); return "/respaldo", "Copia iniciada."
+    if path == "/trash/restore":
+        restore(f.get("share", ""), f.get("rel", "")); return "/papelera", "Archivo restaurado."
+    if path == "/trash/empty":
+        top = share_path(known_share(f.get("share", ""))) + "/.papelera"
+        shutil.rmtree(top, ignore_errors=True); return "/papelera", "Papelera vaciada."
+    if path in ("/reboot", "/poweroff"):
+        run(["systemctl", path[1:], "--no-block"]); return "/", "Orden enviada."
+    raise Bad("Acción desconocida.")
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, body, code=200, location=None, cookie=None):
+        data = body.encode("utf-8", "replace")
+        self.send_response(code)
+        if location:
+            self.send_header("Location", location)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        for k, v in (("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data))),
+                     ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff")):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def session(self):
+        jar = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        sid = jar["zt"].value if "zt" in jar else ""
+        s = SESSIONS.get(sid)
+        if s and s["until"] > time.time():
+            s["until"] = time.time() + 3600
+            return sid, s
+        return "", None
+
+    def login_page(self, msg="", code=200):
+        first = not load("admin", None)
+        inner = '<form method="post" action="/login">%s <button>%s</button></form>' % (PASS, "Crear clave" if first else "Entrar")
+        self.send(page(section("Crea la clave de administrador" if first else "Administrador", inner), msg=msg, err=True, nav=False), code)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        _, s = self.session()
+        if not s:
+            return self.login_page()
+        q = parse_qs(url.query)
+        try:
+            body = view(url.path, s["csrf"])
+        except (Bad, OSError, ValueError) as ex:
+            return self.send(page("", url.path, str(ex), True), 500)
+        if body is None:
+            return self.send(page("", msg="No existe.", err=True), 404)
+        self.send(page(body, url.path, q.get("m", [""])[0], "err" in q))
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= 65536:
+            return self.send("", 413)
+        f = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}
+        ip = self.client_address[0]
+        if path == "/login":
+            return self.login(f.get("password", ""), ip)
+        sid, s = self.session()
+        if not s or not hmac.compare_digest(s["csrf"].encode(), f.get("csrf", "").encode()):
+            return self.login_page("La sesión venció. Vuelve a entrar.", 403)
+        if path == "/logout":
+            SESSIONS.pop(sid, None)
+            return self.send("", 303, "/")
+        try:
+            with LOCK:
+                dest, msg = action(path, f, ip)
+            self.send("", 303, "%s?m=%s" % (dest, quote(msg)))
+        except (Bad, OSError, ValueError) as ex:
+            ref = urlparse(self.headers.get("Referer", "/")).path or "/"
+            ref = ref if ref in dict(TABS) else "/"
+            self.send("", 303, "%s?err=1&m=%s" % (ref, quote(str(ex))))
+
+    def login(self, pw, ip):
+        count, since = FAILS.get(ip, (0, 0))
+        if count >= 5 and time.time() - since < 300:
+            return self.login_page("Demasiados intentos. Espera 5 minutos.", 429)
+        with LOCK:
+            admin = load("admin", None)
+            if not admin:
+                try:
+                    check_password(pw)
+                except Bad as ex:
+                    return self.login_page(str(ex), 400)
+                salt = secrets.token_hex(16)
+                save("admin", {"salt": salt, "hash": pwhash(pw, salt)})
+            elif not hmac.compare_digest(admin["hash"], pwhash(pw, admin["salt"])):
+                FAILS[ip] = (count + 1 if time.time() - since < 300 else 1, time.time())
+                return self.login_page("Clave incorrecta.", 403)
+        FAILS.pop(ip, None)
+        sid = secrets.token_urlsafe(32)
+        SESSIONS[sid] = {"csrf": secrets.token_urlsafe(24), "until": time.time() + 3600}
+        self.send("", 303, "/", "zt=%s; HttpOnly; SameSite=Strict; Path=/%s" % (sid, "; Secure" if TLS else ""))
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    context = None
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.context:  # el handshake ocurre en el hilo de la conexion, no en el que acepta
+            sock.settimeout(30)
+            sock = self.context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
+
+    def handle_error(self, request, client_address):
+        pass
+
+def main():
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    server = Server(("0.0.0.0", PORT), Handler)
+    if TLS:
+        crt, key = CONF + "/cert.pem", CONF + "/key.pem"
+        if not os.path.exists(crt) or not os.path.exists(key):  # certificado propio de cada equipo
+            os.umask(0o077)
+            run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj",
+                 "/CN=nas-zolutionstic", "-keyout", key, "-out", crt], timeout=300)
+        server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.context.load_cert_chain(crt, key)
+    threading.Thread(target=scheduler, daemon=True).start()
+    server.serve_forever()
+
+if __name__ == "__main__":
+    main()

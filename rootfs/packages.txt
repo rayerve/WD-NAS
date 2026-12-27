@@ -36,3 +36,7 @@ samba
 #  "ksmbd-tools | samba" and debootstrap always takes the first alternative, which conflicts with samba)
 # Btrfs data partition (wdmycloud-format-data, monthly scrub)
 btrfs-progs
+# Panel ZolutionsTIC: certificado, respaldo a OneDrive y multimedia DLNA
+openssl
+rclone
+minidlna
