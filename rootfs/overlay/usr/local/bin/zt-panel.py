@@ -3,9 +3,9 @@
 Solo biblioteca estandar. HTTPS en el puerto 8443; el firewall lo limita a la red local y a tailscale0.
 Los comandos se ejecutan sin shell y las claves viajan por stdin. Restablecer la clave: rm /etc/zt-panel/admin.json"""
 import grp, hashlib, hmac, html, http.cookies, ipaddress, json, os, pwd, re, secrets, shutil, ssl, subprocess
-import threading, time
+import threading, time, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlparse, quote
+from urllib.parse import parse_qs, urlparse, quote, urlencode
 
 ETC = os.environ.get("ZT_ETC", "/etc")
 DATA = os.environ.get("ZT_DATA", "/srv/data")
@@ -204,20 +204,93 @@ def set_dlna(share):
         run(["systemctl", "disable", "--now", "minidlna"])
     save("dlna", {"share": share})
 
-def set_rclone(text):
-    allowed = {"type", "token", "drive_id", "drive_type", "client_id", "client_secret", "region"}
-    found = {}
-    for line in text.strip().splitlines():
-        line = line.strip()
-        if not line or line == "[onedrive]":
-            continue
-        key, sep, value = line.partition("=")
-        if not sep or key.strip() not in allowed:
-            raise Bad("Línea no reconocida. Pega solo la sección [onedrive] de 'rclone config show onedrive'.")
-        found[key.strip()] = value.strip()
-    if found.get("type") != "onedrive" or not found.get("token") or not found.get("drive_id"):
-        raise Bad("Faltan type = onedrive, token o drive_id.")
-    write(CONF + "/rclone.conf", "[onedrive]\n" + "".join("%s = %s\n" % kv for kv in found.items()))
+# ---------- OneDrive: inicio de sesion con codigo (cliente publico) ----------
+MS = "https://login.microsoftonline.com/common/oauth2/v2.0/"
+SCOPE = "Files.ReadWrite offline_access"
+RELAY_PORT = 8444
+LINK = {}
+
+def ms_call(url, data=None, bearer=None):
+    req = urllib.request.Request(url, urlencode(data).encode() if data else None,
+                                 {"Authorization": "Bearer " + bearer} if bearer else {})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as ex:
+        try:
+            return ex.code, json.load(ex)
+        except ValueError:
+            return ex.code, {}
+    except (OSError, ValueError) as ex:
+        raise Bad("Sin conexión con Microsoft: %s" % ex)
+
+def link_start(client_id):
+    client_id = client_id.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", client_id):
+        raise Bad("El Id. de aplicación no tiene el formato correcto.")
+    status, r = ms_call(MS + "devicecode", {"client_id": client_id, "scope": SCOPE})
+    if status != 200:
+        raise Bad("Microsoft rechazó la solicitud: %s" % r.get("error_description", status)[:200])
+    save("onedrive", {"client_id": client_id})
+    LINK.clear()
+    LINK.update(code=r["user_code"], url=r["verification_uri"], status="Esperando que inicies sesión…",
+                id=r["device_code"])
+    threading.Thread(target=link_wait, args=(client_id, r["device_code"], int(r.get("interval", 5)),
+                     time.time() + int(r.get("expires_in", 900))), daemon=True).start()
+
+def link_wait(client_id, device_code, interval, until):
+    try:
+        while time.time() < until and LINK.get("id") == device_code:
+            time.sleep(interval)
+            status, r = ms_call(MS + "token", {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                                               "client_id": client_id, "device_code": device_code})
+            if status == 200:
+                link_finish(client_id, r)
+                return
+            if r.get("error") == "slow_down":
+                interval += 5
+            elif r.get("error") != "authorization_pending":
+                raise Bad(r.get("error_description", "inicio de sesión rechazado")[:200])
+        raise Bad("El código venció. Pulsa Conectar de nuevo.")
+    except (Bad, OSError, KeyError) as ex:
+        if LINK.get("id") == device_code:
+            LINK.update(code="", status=str(ex))
+
+def link_finish(client_id, token):
+    status, drive = ms_call("https://graph.microsoft.com/v1.0/me/drive", bearer=token["access_token"])
+    if status != 200:
+        raise Bad("La cuenta no tiene OneDrive disponible.")
+    expiry = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + int(token.get("expires_in", 3600))))
+    data = {"access_token": token["access_token"], "token_type": "Bearer",
+            "refresh_token": token["refresh_token"], "expiry": expiry}
+    # token_url local: rclone anade su propia clave secreta, que Microsoft rechaza en un cliente publico
+    write(CONF + "/rclone.conf", "[onedrive]\ntype = onedrive\nclient_id = %s\ntoken_url = http://127.0.0.1:%d/token\n"
+          "token = %s\ndrive_id = %s\ndrive_type = %s\n" % (client_id, RELAY_PORT, json.dumps(data),
+          drive["id"], drive.get("driveType", "business")))
+    LINK.update(code="", status="Cuenta conectada.")
+
+class Relay(BaseHTTPRequestHandler):
+    """Solo en 127.0.0.1: reenvia a Microsoft la renovacion del token sin clave secreta."""
+    timeout = 30
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        length = min(int(self.headers.get("Content-Length", "0")), 65536)
+        f = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+        try:
+            status, r = ms_call(MS + "token", {"grant_type": "refresh_token", "scope": SCOPE,
+                                "client_id": load("onedrive", {}).get("client_id", ""),
+                                "refresh_token": f.get("refresh_token", "")})
+        except Bad:
+            status, r = 502, {"error": "temporarily_unavailable"}
+        data = json.dumps(r).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 def backup():
     if not BACKUP_LOCK.acquire(blocking=False):
@@ -340,9 +413,14 @@ def view(path, c):
         sched = (boxes or "Crea primero una carpeta.") + '<p><label><input type="checkbox" name="enabled"%s> Copiar cada día a las</label> <select name="hour">%s</select></p>' % (
             " checked" if cfg.get("enabled") else "", options([(h, "%02d:00" % h) for h in range(24)], cfg.get("hour", 2)))
         status = "En curso…" if BACKUP_LOCK.locked() else "%s · %s" % (res.get("when", "nunca"), res.get("text", ""))
+        connect = form(c, "/backup/link", '<input name="client_id" size="40" placeholder="Id. de aplicación (cliente)" value="%s" required>'
+                       % e(load("onedrive", {}).get("client_id", "")), "Conectar OneDrive", "g")
+        if LINK.get("code"):
+            connect += ('<p>Abre <a href="%s" target="_blank" rel="noopener">%s</a> y escribe el código <b style="font-size:22px">%s</b></p>'
+                        '<p><a href="/respaldo">Ya inicié sesión: actualizar</a></p>' % (e(LINK["url"]), e(LINK["url"]), e(LINK["code"])))
+        connect += "<p>%s</p>" % e(LINK.get("status", ""))
         return (section("Cuenta de OneDrive: " + ("vinculada" if linked else "sin vincular"),
-                "<p>En tu PC ejecuta <code>rclone config</code>, crea un remoto llamado <code>onedrive</code> y pega aquí la salida de <code>rclone config show onedrive</code>.</p>"
-                + form(c, "/backup/link", '<textarea name="text" required></textarea>', "Vincular")) +
+                connect) +
                 section("Qué copiar", form(c, "/backup/save", sched, "Guardar")) +
                 section("Último respaldo", e(status) + "<p>" + form(c, "/backup/run", "", "Copiar ahora", "g") +
                         "</p><p>La hora del NAS es %s. La copia no borra nada en OneDrive.</p>" % time.strftime("%H:%M %Z")))
@@ -392,7 +470,7 @@ def action(path, f, ip):
     if path == "/dlna":
         set_dlna(f.get("share", "")); return "/servicios", "Multimedia actualizado."
     if path == "/backup/link":
-        set_rclone(f.get("text", "")); return "/respaldo", "Cuenta vinculada."
+        link_start(f.get("client_id", "")); return "/respaldo", "Sigue las instrucciones para iniciar sesión."
     if path == "/backup/save":
         hour = f.get("hour", "2")
         if hour not in map(str, range(24)):
@@ -533,6 +611,8 @@ def main():
                  "/CN=nas-zolutionstic", "-keyout", key, "-out", crt], timeout=300)
         server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.context.load_cert_chain(crt, key)
+    relay = ThreadingHTTPServer(("127.0.0.1", RELAY_PORT), Relay)
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     server.serve_forever()
 
