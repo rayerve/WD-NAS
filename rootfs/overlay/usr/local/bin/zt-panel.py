@@ -468,7 +468,7 @@ input,select,textarea,button{font:inherit;padding:7px 9px;border:1px solid #c6cc
 textarea{width:100%;height:120px}button{background:var(--brand);color:#fff;border:0;cursor:pointer}
 button.g{background:var(--green)}button.d{background:#a32b2b}form{display:inline-block;margin:2px 0}
 .msg{padding:10px 14px;border-radius:6px;background:#e6f2ea;margin-bottom:14px}.err{background:#fbe9e9}"""
-TABS = [("/", "Estado"), ("/usuarios", "Usuarios"), ("/carpetas", "Carpetas"), ("/servicios", "Tailscale y DLNA"),
+TABS = [("/", "Estado"), ("/usuarios", "Usuarios"), ("/carpetas", "Carpetas"), ("/archivos", "Archivos"), ("/servicios", "Tailscale y DLNA"),
         ("/respaldo", "OneDrive"), ("/alertas", "Alertas"), ("/papelera", "Papelera"), ("/registro", "Registro")]
 
 def page(body, path="", msg="", err=False, nav=True):
@@ -557,6 +557,50 @@ def status_text():
               ("DISCO", disk), ("SERVICIOS", services), ("RESPALDOS", copies or [("Sin carpetas configuradas", "")])]
     return "estado\n" + "\n\n".join(
         title + "\n" + "\n".join("%s: %s" % (k, v) if v != "" else str(k) for k, v in rows) for title, rows in blocks)
+
+# ---------- explorador de archivos (solo lectura) ----------
+def inside(share, rel):
+    base = os.path.realpath(share_path(known_share(share)))
+    p = os.path.realpath(os.path.join(base, rel))  # realpath: ni ".." ni enlaces salen de la carpeta
+    if (p != base and not p.startswith(base + os.sep)) or ".papelera" in os.path.relpath(p, base).split(os.sep):
+        raise Bad("Ruta no válida.")
+    return base, p
+
+def link(path, share, rel, text):
+    q = "share=%s&ruta=%s" % (quote(share), quote(os.fsencode(rel)))
+    return '<a href="%s?%s">%s</a>' % (path, q.replace("&", "&amp;"), e(text))
+
+def size_text(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return "%d %s" % (n, unit) if unit == "B" else "%.1f %s" % (n, unit)
+        n /= 1024
+    return "%.2f TB" % n
+
+def files_page(share, rel):
+    shares = sorted(load("shares", {}))
+    if not share:
+        items = "".join("<tr><td>📁 %s" % link("/archivos", n, "", n) for n in shares)
+        return section("Archivos", "<table>%s</table>" % items if items else "Aún no hay carpetas.")
+    base, p = inside(share, rel)
+    here = os.path.relpath(p, base)
+    here = "" if here == "." else here
+    parts = here.split(os.sep) if here else []
+    crumbs = ['<a href="/archivos">Inicio</a>', link("/archivos", share, "", share)]
+    crumbs += [link("/archivos", share, "/".join(parts[:i + 1]), n) for i, n in enumerate(parts)]
+    with os.scandir(p) as it:
+        entries = sorted((x for x in it if x.name != ".papelera" and not x.is_symlink()),
+                         key=lambda x: (not x.is_dir(), x.name.lower()))
+    rows = "<tr><th>Nombre<th>Tamaño<th>Modificado"
+    for x in entries[:1000]:
+        st, child = x.stat(), os.path.join(here, x.name)
+        folder = x.is_dir()
+        rows += "<tr><td>%s %s<td>%s<td>%s" % (
+            "📁" if folder else "📄", link("/archivos" if folder else "/descargar", share, child, x.name),
+            "" if folder else size_text(st.st_size), time.strftime("%d/%m/%Y %H:%M", time.localtime(st.st_mtime)))
+    note = "<p>Se muestran los primeros 1000 de %d.</p>" % len(entries) if len(entries) > 1000 else ""
+    return section("Archivos", "<p>%s</p><table>%s</table>%s%s" % (
+        " / ".join(crumbs), rows, "" if entries else "<p>Carpeta vacía.</p>", note))
 
 def view(path, c):
     shares = load("shares", {})
@@ -764,14 +808,33 @@ class Handler(BaseHTTPRequestHandler):
         inner = '<form method="post" action="/login">%s <button>%s</button></form>' % (PASS, "Crear clave" if first else "Entrar")
         self.send(page(section("Crea la clave de administrador" if first else "Administrador", inner), msg=msg, err=True, nav=False), code)
 
+    def download(self, share, rel):
+        p = inside(share, rel)[1]
+        if not os.path.isfile(p):
+            raise Bad("Archivo no encontrado.")
+        with open(p, "rb") as f:
+            self.send_response(200)
+            for k, v in (("Content-Type", "application/octet-stream"), ("Content-Length", str(os.fstat(f.fileno()).st_size)),
+                         ("Content-Disposition", "attachment; filename*=UTF-8''%s" % quote(os.fsencode(os.path.basename(p)), safe="")),
+                         ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")):
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                shutil.copyfileobj(f, self.wfile, 65536)
+            except OSError:
+                self.close_connection = True  # el navegador cancelo la descarga
+
     def do_GET(self):
         url = urlparse(self.path)
         _, s = self.session()
         if not s:
             return self.login_page()
-        q = parse_qs(url.query)
+        q = parse_qs(url.query, errors="surrogateescape")
         try:
-            body = view(url.path, s["csrf"])
+            share, rel = q.get("share", [""])[0], q.get("ruta", [""])[0]
+            if url.path == "/descargar":
+                return self.download(share, rel)
+            body = files_page(share, rel) if url.path == "/archivos" else view(url.path, s["csrf"])
         except (Bad, OSError, ValueError) as ex:
             return self.send(page("", url.path, str(ex), True), 500)
         if body is None:
