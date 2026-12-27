@@ -303,6 +303,13 @@ def purge_history(base, days):
         if m and m.group(1) < limit:
             rclone("purge", base + "/historial/" + d.rstrip("/"), timeout=3600)
 
+def purge_full(base, count):
+    # solo se llama despues de una copia correcta; nunca borra las ultimas "count"
+    dirs = sorted(d for d in rclone("lsf", "--dirs-only", base + "/completas", check=False).splitlines()
+                  if re.fullmatch(r"\d{4}-\d\d-\d\d(_\d{6})?/", d))
+    for d in dirs[:-count]:
+        rclone("purge", base + "/completas/" + d.rstrip("/"), timeout=3600)
+
 def backup():
     if not BACKUP_LOCK.acquire(blocking=False):
         return
@@ -315,13 +322,18 @@ def backup():
             if share not in load("shares", {}):
                 continue
             base = "onedrive:Respaldo-NAS/" + share
-            try:  # "actual" refleja la carpeta; lo reemplazado o borrado pasa a historial/<fecha>
+            try:  # "full": carpeta completa por fecha; si no, "actual" + historial/<fecha>
                 if not os.path.isdir(share_path(share)):
                     raise Bad("la carpeta no existe en el NAS")
-                rclone("sync", share_path(share), base + "/actual", "--backup-dir", base + "/historial/" + stamp,
-                       "--exclude", "/.papelera/**", timeout=20 * 3600)
-                if cfg.get("keep"):
-                    purge_history(base, cfg["keep"])
+                if cfg.get("modes", {}).get(share) == "full":
+                    rclone("copy", share_path(share), base + "/completas/" + stamp,
+                           "--exclude", "/.papelera/**", timeout=20 * 3600)
+                    purge_full(base, cfg.get("copies", 7))
+                else:
+                    rclone("sync", share_path(share), base + "/actual", "--backup-dir", base + "/historial/" + stamp,
+                           "--exclude", "/.papelera/**", timeout=20 * 3600)
+                    if cfg.get("keep"):
+                        purge_history(base, cfg["keep"])
             except Bad as ex:
                 errors.append("%s: %s" % (share, ex))
         with LOCK:
@@ -427,10 +439,14 @@ def view(path, c):
     if path == "/respaldo":
         cfg, res = load("backup", {}), load("result", {})
         linked = os.path.exists(CONF + "/rclone.conf")
-        boxes = "".join('<label><input type="checkbox" name="f_%s"%s> %s</label> ' % (e(s),
-                        " checked" if s in cfg.get("folders", []) else "", e(s)) for s in sorted(shares))
+        boxes = "".join('<p><label><input type="checkbox" name="f_%s"%s> %s</label> <select name="m_%s">%s</select></p>' % (
+            e(s), " checked" if s in cfg.get("folders", []) else "", e(s), e(s),
+            options([("inc", "Con historial"), ("full", "Copia completa por fecha")], cfg.get("modes", {}).get(s, "inc")))
+            for s in sorted(shares))
         sched = (boxes or "Crea primero una carpeta.") + '<p><label><input type="checkbox" name="enabled"%s> Copiar cada día a las</label> <select name="hour">%s</select></p>' % (
             " checked" if cfg.get("enabled") else "", options([(h, "%02d:00" % h) for h in range(24)], cfg.get("hour", 2)))
+        sched += '<p>Copias completas a conservar: <select name="copies">%s</select></p>' % options(
+            [(3, "3"), (7, "7"), (14, "14"), (30, "30")], cfg.get("copies", 7))
         sched += '<p>Guardar el historial: <select name="keep">%s</select></p>' % options(
             [(0, "Siempre"), (30, "30 días"), (90, "90 días")], cfg.get("keep", 0))
         status = "En curso…" if BACKUP_LOCK.locked() else "%s · %s" % (res.get("when", "nunca"), res.get("text", ""))
@@ -444,7 +460,7 @@ def view(path, c):
                 connect) +
                 section("Qué copiar", form(c, "/backup/save", sched, "Guardar")) +
                 section("Último respaldo", e(status) + "<p>" + form(c, "/backup/run", "", "Copiar ahora", "g") +
-                        "</p><p>La hora del NAS es %s. <b>actual</b> es igual a la carpeta del NAS; lo que se cambie o borre pasa a <b>historial/fecha</b>. Es un respaldo: lo que edites en OneDrive no vuelve al NAS.</p>" % time.strftime("%H:%M %Z")))
+                        "</p><p>La hora del NAS es %s. <b>Con historial:</b> <b>actual</b> es igual a la carpeta del NAS y lo que se cambie o borre pasa a <b>historial/fecha</b>. <b>Copia completa:</b> toda la carpeta en <b>completas/fecha</b> cada día; ocupa y sube mucho más. Es un respaldo: lo que edites en OneDrive no vuelve al NAS.</p>" % time.strftime("%H:%M %Z")))
     if path == "/papelera":
         rows = "".join("<tr><td>%s<td>%s<td>%s" % (e(s), e(r), form(c, "/trash/restore", hidden("share", s) + hidden("rel", r),
                        "Restaurar")) for s, r in trash_items())
@@ -499,7 +515,11 @@ def action(path, f, ip):
         keep = f.get("keep", "0")
         if keep not in ("0", "30", "90"):
             raise Bad("Plazo no válido.")
-        save("backup", {"enabled": "enabled" in f, "hour": int(hour), "keep": int(keep),
+        copies = f.get("copies", "7")
+        if copies not in ("3", "7", "14", "30"):
+            raise Bad("Cantidad no válida.")
+        save("backup", {"enabled": "enabled" in f, "hour": int(hour), "keep": int(keep), "copies": int(copies),
+                        "modes": {s: "full" for s in load("shares", {}) if f.get("m_" + s) == "full"},
                         "folders": [s for s in load("shares", {}) if "f_" + s in f]})
         return "/respaldo", "Programación guardada."
     if path == "/backup/run":
