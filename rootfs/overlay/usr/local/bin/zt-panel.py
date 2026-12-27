@@ -186,6 +186,12 @@ def tailscale():
     except ValueError:
         return {}
 
+def ts_ssh():
+    try:
+        return bool(json.loads(run(["tailscale", "debug", "prefs"], check=False) or "{}").get("RunSSH"))
+    except ValueError:
+        return False
+
 def set_dlna(share):
     if share:
         known_share(share)
@@ -318,6 +324,9 @@ def view(path, c):
             body += '<p><a href="%s" target="_blank" rel="noopener">Vincular este NAS a tu cuenta</a></p>' % e(url)
         body += form(c, "/ts/up", "", "Activar", "g") + " " + form(c, "/ts/down", "", "Desactivar", "d", "¿Desactivar Tailscale?")
         body += " " + form(c, "/ts/logout", "", "Cerrar sesión", "d", "¿Desvincular este NAS de la cuenta?")
+        on = ts_ssh()
+        body += "<p>Tailscale SSH (terminal remota con tu cuenta): <b>%s</b></p>" % ("Activado" if on else "Desactivado")
+        body += form(c, "/ts/ssh", hidden("on", "" if on else "1"), "Desactivar SSH" if on else "Activar SSH", "d" if on else "g")
         cur = load("dlna", {}).get("share", "")
         dl = form(c, "/dlna", '<select name="share">%s</select>' % options(
             [("", "Apagado")] + [(s, s) for s in sorted(shares)], cur), "Aplicar")
@@ -369,13 +378,17 @@ def action(path, f, ip):
         shares = load("shares", {}); del shares[name]; apply_shares(shares)
         return "/carpetas", "Ya no se comparte. Los archivos siguen en el disco."
     if path == "/ts/up":
-        subprocess.Popen(["tailscale", "up", "--netfilter-mode=off"], stdin=subprocess.DEVNULL,
+        # "up" exige repetir los ajustes activos, o falla
+        subprocess.Popen(["tailscale", "up", "--netfilter-mode=off"] + (["--ssh"] if ts_ssh() else []), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         time.sleep(3); return "/servicios", "Activando. Si aparece un enlace, ábrelo para vincular."
     if path in ("/ts/down", "/ts/logout"):
         if ipaddress.ip_address(ip) in ipaddress.ip_network("100.64.0.0/10"):
             raise Bad("Estás conectado por Tailscale: desactívalo desde la red local.")
         run(["tailscale", path[4:]]); return "/servicios", "Listo."
+    if path == "/ts/ssh":
+        run(["tailscale", "set", "--ssh=%s" % ("true" if f.get("on") else "false"), "--accept-risk=lose-ssh"])
+        return "/servicios", "Tailscale SSH actualizado."
     if path == "/dlna":
         set_dlna(f.get("share", "")); return "/servicios", "Multimedia actualizado."
     if path == "/backup/link":
