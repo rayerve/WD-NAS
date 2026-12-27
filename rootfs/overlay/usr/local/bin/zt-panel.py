@@ -2,6 +2,7 @@
 """Panel ZolutionsTIC: usuarios, carpetas, permisos, Tailscale, DLNA, OneDrive, papelera y registro.
 Solo biblioteca estandar. HTTPS en el puerto 8443; el firewall lo limita a la red local y a tailscale0.
 Los comandos se ejecutan sin shell y las claves viajan por stdin. Restablecer la clave: rm /etc/zt-panel/admin.json"""
+import datetime
 import grp, hashlib, hmac, html, http.cookies, ipaddress, json, os, pwd, re, secrets, shutil, ssl, subprocess
 import threading, time, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -310,17 +311,25 @@ def purge_full(base, count):
     for d in dirs[:-count]:
         rclone("purge", base + "/completas/" + d.rstrip("/"), timeout=3600)
 
-def backup():
+def due(cfg, last, share):
+    if share not in last:
+        return True
+    days = datetime.date.today() - datetime.date.fromisoformat(last[share])
+    return days.days >= cfg.get("every", {}).get(share, 1)
+
+def backup(only_due=False):
     if not BACKUP_LOCK.acquire(blocking=False):
         return
     try:
         cfg, errors = load("backup", {}), []
         today = time.strftime("%Y-%m-%d")
+        last, ran = dict(load("result", {}).get("last", {})), False
         # una segunda copia el mismo dia no debe pisar las versiones que guardo la primera
         stamp = time.strftime("%Y-%m-%d_%H%M%S") if load("result", {}).get("day") == today else today
         for share in cfg.get("folders", []):
-            if share not in load("shares", {}):
+            if share not in load("shares", {}) or (only_due and not due(cfg, last, share)):
                 continue
+            ran = True
             base = "onedrive:Respaldo-NAS/" + share
             try:  # "full": carpeta completa por fecha; si no, "actual" + historial/<fecha>
                 if not os.path.isdir(share_path(share)):
@@ -334,11 +343,13 @@ def backup():
                            "--exclude", "/.papelera/**", timeout=20 * 3600)
                     if cfg.get("keep"):
                         purge_history(base, cfg["keep"])
+                last[share] = today  # si falla, se reintenta al dia siguiente
             except Bad as ex:
                 errors.append("%s: %s" % (share, ex))
-        with LOCK:
-            save("result", {"day": today, "when": time.strftime("%d/%m/%Y %H:%M"),
-                            "text": "; ".join(errors) or "Correcto"})
+        if ran:
+            with LOCK:
+                save("result", {"day": today, "when": time.strftime("%d/%m/%Y %H:%M"),
+                                "text": "; ".join(errors) or "Correcto", "last": last})
     finally:
         BACKUP_LOCK.release()
 
@@ -349,7 +360,7 @@ def scheduler():
         cfg, now = load("backup", {}), time.localtime()
         if cfg.get("enabled") and now.tm_hour == cfg.get("hour") and done != now.tm_yday:
             done = now.tm_yday
-            backup()
+            backup(only_due=True)
 
 # ---------- HTML ----------
 CSS = """:root{--brand:#2F529D;--green:#0D5F2D}*{box-sizing:border-box}
@@ -439,11 +450,13 @@ def view(path, c):
     if path == "/respaldo":
         cfg, res = load("backup", {}), load("result", {})
         linked = os.path.exists(CONF + "/rclone.conf")
-        boxes = "".join('<p><label><input type="checkbox" name="f_%s"%s> %s</label> <select name="m_%s">%s</select></p>' % (
+        boxes = "".join('<p><label><input type="checkbox" name="f_%s"%s> %s</label> <select name="m_%s">%s</select> <select name="d_%s">%s</select></p>' % (
             e(s), " checked" if s in cfg.get("folders", []) else "", e(s), e(s),
-            options([("inc", "Con historial"), ("full", "Copia completa por fecha")], cfg.get("modes", {}).get(s, "inc")))
+            options([("inc", "Con historial"), ("full", "Copia completa por fecha")], cfg.get("modes", {}).get(s, "inc")),
+            e(s), options([(1, "Cada día"), (7, "Cada 7 días"), (15, "Cada 15 días"), (30, "Cada 30 días")],
+                          cfg.get("every", {}).get(s, 1)))
             for s in sorted(shares))
-        sched = (boxes or "Crea primero una carpeta.") + '<p><label><input type="checkbox" name="enabled"%s> Copiar cada día a las</label> <select name="hour">%s</select></p>' % (
+        sched = (boxes or "Crea primero una carpeta.") + '<p><label><input type="checkbox" name="enabled"%s> Copiar automáticamente a las</label> <select name="hour">%s</select></p>' % (
             " checked" if cfg.get("enabled") else "", options([(h, "%02d:00" % h) for h in range(24)], cfg.get("hour", 2)))
         sched += '<p>Copias completas a conservar: <select name="copies">%s</select></p>' % options(
             [(3, "3"), (7, "7"), (14, "14"), (30, "30")], cfg.get("copies", 7))
@@ -460,7 +473,7 @@ def view(path, c):
                 connect) +
                 section("Qué copiar", form(c, "/backup/save", sched, "Guardar")) +
                 section("Último respaldo", e(status) + "<p>" + form(c, "/backup/run", "", "Copiar ahora", "g") +
-                        "</p><p>La hora del NAS es %s. <b>Con historial:</b> <b>actual</b> es igual a la carpeta del NAS y lo que se cambie o borre pasa a <b>historial/fecha</b>. <b>Copia completa:</b> toda la carpeta en <b>completas/fecha</b> cada día; ocupa y sube mucho más. Es un respaldo: lo que edites en OneDrive no vuelve al NAS.</p>" % time.strftime("%H:%M %Z")))
+                        "</p><p>La hora del NAS es %s. <b>Con historial:</b> <b>actual</b> es igual a la carpeta del NAS y lo que se cambie o borre pasa a <b>historial/fecha</b>. <b>Copia completa:</b> toda la carpeta en <b>completas/fecha</b> en cada copia; ocupa y sube mucho más. Es un respaldo: lo que edites en OneDrive no vuelve al NAS.</p>" % time.strftime("%H:%M %Z")))
     if path == "/papelera":
         rows = "".join("<tr><td>%s<td>%s<td>%s" % (e(s), e(r), form(c, "/trash/restore", hidden("share", s) + hidden("rel", r),
                        "Restaurar")) for s, r in trash_items())
@@ -518,7 +531,11 @@ def action(path, f, ip):
         copies = f.get("copies", "7")
         if copies not in ("3", "7", "14", "30"):
             raise Bad("Cantidad no válida.")
+        every = {s: f.get("d_" + s, "1") for s in load("shares", {})}
+        if any(v not in ("1", "7", "15", "30") for v in every.values()):
+            raise Bad("Frecuencia no válida.")
         save("backup", {"enabled": "enabled" in f, "hour": int(hour), "keep": int(keep), "copies": int(copies),
+                        "every": {s: int(v) for s, v in every.items()},
                         "modes": {s: "full" for s in load("shares", {}) if f.get("m_" + s) == "full"},
                         "folders": [s for s in load("shares", {}) if "f_" + s in f]})
         return "/respaldo", "Programación guardada."
