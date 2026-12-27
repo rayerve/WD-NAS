@@ -76,6 +76,7 @@ chroot "$R" systemctl disable nmbd.service samba-ad-dc.service >/dev/null 2>&1 |
 chroot "$R" systemctl mask samba-ad-dc.service >/dev/null 2>&1 || true
 chroot "$R" systemctl disable apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
 mkdir -p "$R/srv/data" "$R/var/log/journal"
+ln -sf /usr/share/zoneinfo/America/Lima "$R/etc/localtime"; echo America/Lima > "$R/etc/timezone"
 # version stamp
 echo "wdmycloud-gen1-debian ${VERSION:-unknown} $(date -u +%F) kernel $(cat /work/out/kernel.release)" > "$R/etc/wdmycloud-release"
 # release rule: nothing shipped carries symbols or debug info. Debian strips its binaries, but a few keep a

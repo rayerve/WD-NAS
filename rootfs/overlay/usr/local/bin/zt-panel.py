@@ -602,10 +602,18 @@ def files_page(share, rel):
     return section("Archivos", "<p>%s</p><table>%s</table>%s%s" % (
         " / ".join(crumbs), rows, "" if entries else "<p>Carpeta vacía.</p>", note))
 
+ZONES = [("America/Lima", "Perú (Lima)"), ("America/Bogota", "Colombia (Bogotá)"), ("America/Mexico_City", "México"),
+         ("America/Santiago", "Chile"), ("America/Argentina/Buenos_Aires", "Argentina"), ("Europe/Madrid", "España"), ("Etc/UTC", "UTC")]
+
+def time_section(csrf):
+    zone = run(["timedatectl", "show", "-p", "Timezone", "--value"], check=False).strip()
+    return section("Hora del NAS", "<p><b>%s</b></p>" % time.strftime("%d/%m/%Y %H:%M") + form(
+        csrf, "/hora", '<select name="zone">%s</select>' % options(ZONES, zone), "Guardar zona horaria"))
+
 def view(path, c):
     shares = load("shares", {})
     if path == "/":
-        return status_sections() + section(
+        return status_sections() + time_section(c) + section(
             "Energía", form(c, "/reboot", "", "Reiniciar", "", "¿Reiniciar el NAS?") + " " +
             form(c, "/poweroff", "", "Apagar", "d", "¿Apagar el NAS? Tendrás que encenderlo a mano."))
     if path == "/usuarios":
@@ -747,6 +755,12 @@ def action(path, f, ip):
                         "modes": {s: "full" for s in load("shares", {}) if f.get("m_" + s) == "full"},
                         "folders": [s for s in load("shares", {}) if "f_" + s in f]})
         return "/respaldo", "Programación guardada."
+    if path == "/hora":
+        zone = f.get("zone", "")
+        if zone not in dict(ZONES):
+            raise Bad("Zona horaria no válida.")
+        run(["timedatectl", "set-timezone", zone]); time.tzset()
+        return "/", "Zona horaria guardada."
     if path == "/tg/link":
         tg_link(f.get("token", "")); return "/alertas", "Alertas activadas. Revisa tu Telegram."
     if path == "/tg/test":
