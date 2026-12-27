@@ -48,7 +48,7 @@ chroot "$R" systemctl enable tailscaled.service >/dev/null
 : > "$R/etc/resolv.conf"
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' "$R/etc/locale.gen"; chroot "$R" locale-gen >/dev/null
 echo 'LANG=en_US.UTF-8' > "$R/etc/default/locale"
-ln -sf /usr/share/zoneinfo/UTC "$R/etc/localtime"; echo UTC > "$R/etc/timezone"
+ln -sf /usr/share/zoneinfo/America/Lima "$R/etc/localtime"; echo America/Lima > "$R/etc/timezone"
 # overlay (fstab, mdadm, network, nftables, rsyncd, smartd, status page, journald, ...)
 cp -a /work/rootfs/overlay/. "$R/"
 # modules from our kernel
@@ -76,7 +76,6 @@ chroot "$R" systemctl disable nmbd.service samba-ad-dc.service >/dev/null 2>&1 |
 chroot "$R" systemctl mask samba-ad-dc.service >/dev/null 2>&1 || true
 chroot "$R" systemctl disable apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
 mkdir -p "$R/srv/data" "$R/var/log/journal"
-ln -sf /usr/share/zoneinfo/America/Lima "$R/etc/localtime"; echo America/Lima > "$R/etc/timezone"
 # version stamp
 echo "wdmycloud-gen1-debian ${VERSION:-unknown} $(date -u +%F) kernel $(cat /work/out/kernel.release)" > "$R/etc/wdmycloud-release"
 # release rule: nothing shipped carries symbols or debug info. Debian strips its binaries, but a few keep a
