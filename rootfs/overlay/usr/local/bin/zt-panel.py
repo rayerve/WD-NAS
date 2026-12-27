@@ -317,6 +317,57 @@ def due(cfg, last, share):
     days = datetime.date.today() - datetime.date.fromisoformat(last[share])
     return days.days >= cfg.get("every", {}).get(share, 1)
 
+def tg_api(token, method, data):
+    try:
+        req = urllib.request.Request("https://api.telegram.org/bot%s/%s" % (token, method), urlencode(data).encode())
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except (OSError, ValueError):
+        raise Bad("Telegram no respondió. Revisa el token y la conexión a internet.")  # sin la URL: lleva el token
+
+def tg_send(text):
+    cfg = load("telegram", {})
+    if not cfg.get("chat"):
+        return False
+    tg_api(cfg["token"], "sendMessage", {"chat_id": cfg["chat"], "text": "NAS ZolutionsTIC: " + text[:3000]})
+    return True
+
+def alert_lines():
+    try:
+        with open(DATA + "/.nas-status/smartd-alerts.log") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+def check_alerts():
+    cfg, lines = load("telegram", {}), alert_lines()
+    if not cfg.get("chat") or not lines or lines[-1] == cfg.get("seen"):
+        return
+    new = lines[lines.index(cfg["seen"]) + 1:] if cfg.get("seen") in lines else lines
+    try:
+        tg_send("alerta del disco\n" + "\n".join(new[-5:]))
+    except Bad:
+        return  # se reintenta en la siguiente vuelta
+    cfg["seen"] = lines[-1]
+    with LOCK:
+        save("telegram", cfg)
+
+def tg_link(token):
+    token = token.strip()
+    if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{30,60}", token):
+        raise Bad("El token no tiene el formato de BotFather.")
+    # solo chats privados: el que escribio al bot hace un momento
+    chats = [u["message"]["chat"] for u in tg_api(token, "getUpdates", {}).get("result", [])
+             if u.get("message", {}).get("chat", {}).get("type") == "private"
+             and time.time() - u["message"].get("date", 0) < 600]
+    if not chats:
+        raise Bad("No veo tu mensaje. Escribe «hola» a tu bot en Telegram y vuelve a pulsar el botón.")
+    lines = alert_lines()
+    with LOCK:
+        save("telegram", {"token": token, "chat": chats[-1]["id"], "name": chats[-1].get("first_name", ""),
+                          "seen": lines[-1] if lines else ""})
+    tg_send("alertas activadas. Te avisaré si falla el disco o un respaldo.")
+
 def backup(only_due=False):
     if not BACKUP_LOCK.acquire(blocking=False):
         return
@@ -350,6 +401,11 @@ def backup(only_due=False):
             with LOCK:
                 save("result", {"day": today, "when": time.strftime("%d/%m/%Y %H:%M"),
                                 "text": "; ".join(errors) or "Correcto", "last": last})
+        if errors:
+            try:
+                tg_send("falló el respaldo\n" + "\n".join(errors))
+            except Bad:
+                pass  # queda en la pestaña Estado
     finally:
         BACKUP_LOCK.release()
 
@@ -357,6 +413,7 @@ def scheduler():
     done = None
     while True:
         time.sleep(30)
+        check_alerts()
         cfg, now = load("backup", {}), time.localtime()
         if cfg.get("enabled") and now.tm_hour == cfg.get("hour") and done != now.tm_yday:
             done = now.tm_yday
@@ -376,7 +433,7 @@ textarea{width:100%;height:120px}button{background:var(--brand);color:#fff;borde
 button.g{background:var(--green)}button.d{background:#a32b2b}form{display:inline-block;margin:2px 0}
 .msg{padding:10px 14px;border-radius:6px;background:#e6f2ea;margin-bottom:14px}.err{background:#fbe9e9}"""
 TABS = [("/", "Estado"), ("/usuarios", "Usuarios"), ("/carpetas", "Carpetas"), ("/servicios", "Tailscale y DLNA"),
-        ("/respaldo", "OneDrive"), ("/papelera", "Papelera"), ("/registro", "Registro")]
+        ("/respaldo", "OneDrive"), ("/alertas", "Alertas"), ("/papelera", "Papelera"), ("/registro", "Registro")]
 
 def page(body, path="", msg="", err=False, nav=True):
     links = "".join('<a href="%s"%s>%s</a>' % (p, ' class="on"' if p == path else "", t) for p, t in TABS)
@@ -402,16 +459,62 @@ def options(values, selected):
 
 PASS = '<input type="password" name="password" placeholder="Clave (mín. 8)" required minlength="8">'
 
+def table(rows):
+    return "<table>%s</table>" % "".join("<tr><th>%s<td>%s" % (e(str(k)), e(str(v))) for k, v in rows)
+
+SMART_NAMES = [("5", "Sectores reasignados"), ("197", "Sectores pendientes"), ("198", "Sectores ilegibles"),
+               ("194", "Temperatura (°C)"), ("9", "Horas encendido"), ("12", "Veces encendido")]
+
+def status_sections():
+    alerts, du = [], shutil.disk_usage(DATA)
+    mem = {}
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {l.split(":")[0]: int(l.split()[1]) // 1024 for l in f}
+    except OSError:
+        pass
+    system = [("Espacio libre", "%.2f TB de %.2f TB" % (du.free / 1e12, du.total / 1e12)),
+              ("Memoria libre", "%d de %d MB" % (mem.get("MemAvailable", 0), mem.get("MemTotal", 0))),
+              ("Swap usado", "%d MB" % (mem.get("SwapTotal", 0) - mem.get("SwapFree", 0))),
+              ("Carga de CPU (1, 5, 15 min)", "%s (núcleos: %d)" % (" · ".join("%.2f" % x for x in os.getloadavg()), os.cpu_count() or 1))]
+    # -n standby: mirar el estado no despierta el disco
+    out = run(["smartctl", "-n", "standby", "-H", "-A", "-l", "selftest", "/dev/sda"], check=False)
+    if "STANDBY" in out or "SLEEP" in out:
+        disk = [("Disco", "En reposo (no se despierta para consultarlo)")]
+    else:
+        attrs = {p[0]: p[9] for p in (l.split() for l in out.splitlines()) if len(p) > 9 and p[0].isdigit()}
+        health = "Correcta" if "PASSED" in out else "Revisar"
+        test = re.search(r"^# 1\s+(.+)$", out, re.M)
+        disk = [("Salud", health)] + [(n, attrs.get(i, "—")) for i, n in SMART_NAMES]
+        disk.append(("Última prueba", " ".join(test.group(1).split()) if test else "—"))
+        if health != "Correcta":
+            alerts.append("La salud del disco no es correcta.")
+        if any(attrs.get(i, "0") != "0" for i in ("197", "198")):
+            alerts.append("El disco tiene sectores pendientes o ilegibles.")
+    try:
+        with open(DATA + "/.nas-status/smartd-alerts.log") as f:
+            for line in f.read().splitlines()[-3:]:
+                alerts.append(line[:200])
+    except OSError:
+        pass
+    services = []
+    for name, unit in (("Carpetas compartidas", "smbd"), ("Tailscale", "tailscaled"), ("SSH", "ssh"), ("Multimedia (DLNA)", "minidlna")):
+        state = run(["systemctl", "is-active", unit], check=False).strip()
+        services.append((name, "Activo" if state == "active" else "Apagado" if state == "inactive" else "Falla (%s)" % (state or "?")))
+    cfg, res = load("backup", {}), load("result", {})
+    copies = [(s, "%s · %s" % (res.get("last", {}).get(s, "nunca"), "copia completa" if cfg.get("modes", {}).get(s) == "full" else "con historial"))
+              for s in cfg.get("folders", [])]
+    if res.get("text", "Correcto") != "Correcto":
+        alerts.append("Respaldo: " + res["text"])
+    top = section("Alertas", "".join('<p class="msg err">%s</p>' % e(a) for a in alerts)) if alerts else ""
+    return (top + section("Sistema", table(system)) + section("Disco (SMART)", table(disk)) +
+            section("Servicios", table(services)) +
+            section("Último respaldo correcto", table(copies) if copies else "Aún no hay carpetas para respaldar."))
+
 def view(path, c):
     shares = load("shares", {})
     if path == "/":
-        du = shutil.disk_usage(DATA)
-        smart = run(["smartctl", "-H", "-A", "/dev/sda"], check=False)
-        temp = re.search(r"Temperature_Celsius.*?-\s+(\d+)", smart)
-        health = "Correcta" if "PASSED" in smart else "Revisar"
-        rows = [("Libre", "%.2f TB de %.2f TB" % (du.free / 1e12, du.total / 1e12)), ("Salud del disco", health),
-                ("Temperatura", temp.group(1) + " °C" if temp else "—")]
-        return section("Estado del NAS", "<table>%s</table>" % "".join("<tr><th>%s<td>%s" % r for r in rows)) + section(
+        return status_sections() + section(
             "Energía", form(c, "/reboot", "", "Reiniciar", "", "¿Reiniciar el NAS?") + " " +
             form(c, "/poweroff", "", "Apagar", "d", "¿Apagar el NAS? Tendrás que encenderlo a mano."))
     if path == "/usuarios":
@@ -474,6 +577,16 @@ def view(path, c):
                 section("Qué copiar", form(c, "/backup/save", sched, "Guardar")) +
                 section("Último respaldo", e(status) + "<p>" + form(c, "/backup/run", "", "Copiar ahora", "g") +
                         "</p><p>La hora del NAS es %s. <b>Con historial:</b> <b>actual</b> es igual a la carpeta del NAS y lo que se cambie o borre pasa a <b>historial/fecha</b>. <b>Copia completa:</b> toda la carpeta en <b>completas/fecha</b> en cada copia; ocupa y sube mucho más. Es un respaldo: lo que edites en OneDrive no vuelve al NAS.</p>" % time.strftime("%H:%M %Z")))
+    if path == "/alertas":
+        tg = load("telegram", {})
+        if tg.get("chat"):
+            inner = "<p>Activas para <b>%s</b>.</p>%s %s" % (e(tg.get("name", "")),
+                    form(c, "/tg/test", "", "Enviar prueba", "g"), form(c, "/tg/remove", "", "Desactivar", "d"))
+        else:
+            inner = ('<ol><li>En Telegram abre <b>@BotFather</b>, envía /newbot y copia el token.</li>'
+                     '<li>Abre tu bot nuevo y envíale «hola».</li><li>Pega el token aquí.</li></ol>') + form(
+                    c, "/tg/link", '<input type="password" name="token" size="46" placeholder="Token del bot" required autocomplete="off">', "Activar alertas")
+        return section("Alertas por Telegram", inner + "<p>Avisa cuando el disco reporta un problema o falla un respaldo.</p>")
     if path == "/papelera":
         rows = "".join("<tr><td>%s<td>%s<td>%s" % (e(s), e(r), form(c, "/trash/restore", hidden("share", s) + hidden("rel", r),
                        "Restaurar")) for s, r in trash_items())
@@ -539,6 +652,16 @@ def action(path, f, ip):
                         "modes": {s: "full" for s in load("shares", {}) if f.get("m_" + s) == "full"},
                         "folders": [s for s in load("shares", {}) if "f_" + s in f]})
         return "/respaldo", "Programación guardada."
+    if path == "/tg/link":
+        tg_link(f.get("token", "")); return "/alertas", "Alertas activadas. Revisa tu Telegram."
+    if path == "/tg/test":
+        if not tg_send("mensaje de prueba."):
+            raise Bad("Primero activa las alertas.")
+        return "/alertas", "Mensaje enviado."
+    if path == "/tg/remove":
+        if os.path.exists(CONF + "/telegram.json"):
+            os.remove(CONF + "/telegram.json")
+        return "/alertas", "Alertas desactivadas."
     if path == "/backup/run":
         if not os.path.exists(CONF + "/rclone.conf") or not load("backup", {}).get("folders"):
             raise Bad("Vincula la cuenta y guarda al menos una carpeta.")

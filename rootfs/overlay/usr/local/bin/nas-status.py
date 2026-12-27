@@ -9,6 +9,7 @@ from urllib.parse import urlparse, parse_qs
 
 DISK, NET, ROOT, DATA = "sda", "eth0", "/", "/srv/data"
 STATE_DIR = "/srv/data/.nas-status"
+RUN_DIR = "/run/nas-status"  # lo que se escribe cada minuto va a RAM para que el disco pueda reposar
 STEP, HIST, SLOW_EVERY, SMART_EVERY, KEEP_DAYS = 5, 120, 60, 600, 7
 PORT = int(os.environ.get("PORT", "80"))
 NFS4_OPS = {3: "ACCESS", 4: "CLOSE", 5: "COMMIT", 6: "CREATE", 9: "GETATTR", 11: "LINK", 15: "LOOKUP", 22: "OPEN", 25: "READ",
@@ -234,8 +235,8 @@ def net_link():
 # ---------- history on disk ----------
 class History:
     def __init__(self):
-        self.path = os.path.join(STATE_DIR, "history.csv"); self.rows = []; self.lock = threading.Lock()
-        os.makedirs(STATE_DIR, exist_ok=True)
+        self.path = os.path.join(RUN_DIR, "history.csv"); self.rows = []; self.lock = threading.Lock()
+        os.makedirs(RUN_DIR, exist_ok=True)
         cutoff = time.time() - KEEP_DAYS * 86400
         for l in read(self.path).splitlines():
             f = l.split(",")
@@ -280,7 +281,7 @@ class Sampler(threading.Thread):
         self.ops_rate = {}; self.top = []; self.net_err = {}
         self.smart = {}; self.smart_at = 0; self.smart_temp_at = 0; self.slow = {}; self.slow_at = 0
         self.history = History()
-        self.state_path = os.path.join(STATE_DIR, "state.json")
+        self.state_path = os.path.join(RUN_DIR, "state.json")
         try: self.state = json.load(open(self.state_path))
         except Exception: self.state = {"last_nfs_write": None}
         self.boot = {"boots": None, "last_planned": None}; self.device = {}
@@ -310,11 +311,11 @@ class Sampler(threading.Thread):
                     self.ops_rate = ops; self.top = [{"cpu": round(c, 1), "comm": n, "pid": p} for c, n, p in top if c > 0.5]; self.net_err = errs
                 if s["nfs_w"] > 0: self.state["last_nfs_write"] = int(now)
             self.prev = cur
-            if now - self.smart_at > SMART_EVERY:
+            if now - self.smart_at > SMART_EVERY and (not self.smart or disk_power() != "standby"):
                 sm = smart()
                 with self.lock: self.smart = sm; self.smart_at = now
             if now - self.slow_at > SLOW_EVERY:
-                temp = disk_temp()
+                temp = disk_temp() if disk_power() != "standby" else None
                 slow = {"disk_power": disk_power(), "chrony": chrony(), "failed_units": failed_units(), "kernel_warnings": kernel_warnings(),
                         "ext4_errors": ext4_errors(), "md": mdstat(), "fs": {"root": df(ROOT), "data": df(DATA)}, "clients": nfs_clients(), "link": net_link(), "smartd": smartd_alerts(), "rsyncd": rsyncd_status()}
                 with self.lock:
