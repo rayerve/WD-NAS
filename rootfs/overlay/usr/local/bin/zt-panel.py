@@ -352,12 +352,48 @@ def check_alerts():
     with LOCK:
         save("telegram", cfg)
 
+def tg_update(**values):
+    with LOCK:
+        cfg = load("telegram", {})
+        if cfg.get("chat"):  # si se desactivaron mientras tanto, no se recrean
+            save("telegram", dict(cfg, **values))
+
+def tg_poll():
+    """Responde «estado» al chat vinculado (a nadie mas) y envia el reporte programado."""
+    cfg = load("telegram", {})
+    if not cfg.get("chat"):
+        return
+    ups = tg_api(cfg["token"], "getUpdates", {"offset": cfg.get("offset", 0)}).get("result", [])
+    if ups:
+        tg_update(offset=ups[-1]["update_id"] + 1)
+    asked = any(u.get("message", {}).get("chat", {}).get("id") == cfg["chat"] and
+                u["message"].get("text", "").strip().lower().lstrip("/") == "estado" for u in ups)
+    now, today = time.localtime(), time.strftime("%Y-%m-%d")
+    every = cfg.get("report", "daily")
+    planned = (every != "never" and now.tm_hour == cfg.get("report_hour", 8) and cfg.get("sent") != today
+               and (every == "daily" or now.tm_wday == 0))
+    if asked or planned:
+        tg_send(status_text())
+        if planned:
+            tg_update(sent=today)
+
+def tg_loop():
+    # hilo propio: un respaldo largo no debe dejar sin avisos ni respuestas
+    while True:
+        time.sleep(30)
+        try:
+            check_alerts()
+            tg_poll()
+        except Exception as ex:  # Telegram caido no debe parar el hilo
+            print("telegram:", ex if isinstance(ex, Bad) else type(ex).__name__, flush=True)
+
 def tg_link(token):
     token = token.strip()
     if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{30,60}", token):
         raise Bad("El token no tiene el formato de BotFather.")
     # solo chats privados: el que escribio al bot hace un momento
-    chats = [u["message"]["chat"] for u in tg_api(token, "getUpdates", {}).get("result", [])
+    ups = tg_api(token, "getUpdates", {}).get("result", [])
+    chats = [u["message"]["chat"] for u in ups
              if u.get("message", {}).get("chat", {}).get("type") == "private"
              and time.time() - u["message"].get("date", 0) < 600]
     if not chats:
@@ -365,8 +401,9 @@ def tg_link(token):
     lines = alert_lines()
     with LOCK:
         save("telegram", {"token": token, "chat": chats[-1]["id"], "name": chats[-1].get("first_name", ""),
-                          "seen": lines[-1] if lines else ""})
-    tg_send("alertas activadas. Te avisaré si falla el disco o un respaldo.")
+                          "seen": lines[-1] if lines else "",
+                          "offset": ups[-1]["update_id"] + 1})
+    tg_send("alertas activadas. Te avisaré si falla el disco o un respaldo.\nEscríbeme «estado» cuando quieras un reporte.")
 
 def backup(only_due=False):
     if not BACKUP_LOCK.acquire(blocking=False):
@@ -413,7 +450,6 @@ def scheduler():
     done = None
     while True:
         time.sleep(30)
-        check_alerts()
         cfg, now = load("backup", {}), time.localtime()
         if cfg.get("enabled") and now.tm_hour == cfg.get("hour") and done != now.tm_yday:
             done = now.tm_yday
@@ -465,7 +501,7 @@ def table(rows):
 SMART_NAMES = [("5", "Sectores reasignados"), ("197", "Sectores pendientes"), ("198", "Sectores ilegibles"),
                ("194", "Temperatura (°C)"), ("9", "Horas encendido"), ("12", "Veces encendido")]
 
-def status_sections():
+def status_data():
     alerts, du = [], shutil.disk_usage(DATA)
     mem = {}
     try:
@@ -506,10 +542,21 @@ def status_sections():
               for s in cfg.get("folders", [])]
     if res.get("text", "Correcto") != "Correcto":
         alerts.append("Respaldo: " + res["text"])
+    return alerts, system, disk, services, copies
+
+def status_sections():
+    alerts, system, disk, services, copies = status_data()
     top = section("Alertas", "".join('<p class="msg err">%s</p>' % e(a) for a in alerts)) if alerts else ""
     return (top + section("Sistema", table(system)) + section("Disco (SMART)", table(disk)) +
             section("Servicios", table(services)) +
             section("Último respaldo correcto", table(copies) if copies else "Aún no hay carpetas para respaldar."))
+
+def status_text():
+    alerts, system, disk, services, copies = status_data()
+    blocks = [("ALERTAS", [(a, "") for a in alerts] or [("Sin alertas", "")]), ("SISTEMA", system),
+              ("DISCO", disk), ("SERVICIOS", services), ("RESPALDOS", copies or [("Sin carpetas configuradas", "")])]
+    return "estado\n" + "\n\n".join(
+        title + "\n" + "\n".join("%s: %s" % (k, v) if v != "" else str(k) for k, v in rows) for title, rows in blocks)
 
 def view(path, c):
     shares = load("shares", {})
@@ -582,6 +629,10 @@ def view(path, c):
         if tg.get("chat"):
             inner = "<p>Activas para <b>%s</b>.</p>%s %s" % (e(tg.get("name", "")),
                     form(c, "/tg/test", "", "Enviar prueba", "g"), form(c, "/tg/remove", "", "Desactivar", "d"))
+            inner += "<p>" + form(c, "/tg/report", 'Reporte de estado: <select name="report">%s</select> a las <select name="hour">%s</select>' % (
+                options([("daily", "Cada día"), ("weekly", "Cada lunes"), ("never", "Nunca")], tg.get("report", "daily")),
+                options([(h, "%02d:00" % h) for h in range(24)], tg.get("report_hour", 8))), "Guardar") + "</p>"
+            inner += "<p>Escríbele <b>estado</b> a tu bot y responde en menos de un minuto.</p>"
         else:
             inner = ('<ol><li>En Telegram abre <b>@BotFather</b>, envía /newbot y copia el token.</li>'
                      '<li>Abre tu bot nuevo y envíale «hola».</li><li>Pega el token aquí.</li></ol>') + form(
@@ -658,6 +709,11 @@ def action(path, f, ip):
         if not tg_send("mensaje de prueba."):
             raise Bad("Primero activa las alertas.")
         return "/alertas", "Mensaje enviado."
+    if path == "/tg/report":
+        report, hour = f.get("report", ""), f.get("hour", "")
+        if report not in ("daily", "weekly", "never") or not hour.isdigit() or int(hour) > 23:
+            raise Bad("Programación no válida.")
+        tg_update(report=report, report_hour=int(hour)); return "/alertas", "Reporte guardado."
     if path == "/tg/remove":
         if os.path.exists(CONF + "/telegram.json"):
             os.remove(CONF + "/telegram.json")
@@ -797,6 +853,7 @@ def main():
         server.context.load_cert_chain(crt, key)
     relay = ThreadingHTTPServer(("127.0.0.1", RELAY_PORT), Relay)
     threading.Thread(target=relay.serve_forever, daemon=True).start()
+    threading.Thread(target=tg_loop, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     server.serve_forever()
 
