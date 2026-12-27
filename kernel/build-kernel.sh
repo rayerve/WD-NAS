@@ -36,7 +36,8 @@ elif [ ! -d "$K/.git" ]; then
   echo "$WANT" > "$K/.git/wdmycloud-series"
 fi
 if [ "$KERNEL_SERIES" != 7.4 ]; then
-  cd "$K"; git fetch -q origin; git checkout -q "$KERNEL_REF"
+  cd "$K"; git fetch -q origin; git checkout -qf "$KERNEL_REF"
+  git apply /work/kernel/patches-6.18/*.patch
 fi
 export ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-
 make ls1024a_defconfig

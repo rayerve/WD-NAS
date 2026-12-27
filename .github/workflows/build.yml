@@ -1,0 +1,24 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    branches: [tailscale]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Register ARM emulation
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm
+      - name: Build
+        run: ./build.sh all
+      - name: Check
+        run: ./build.sh check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wdmycloud-image
+          path: out/release/
+          if-no-files-found: error

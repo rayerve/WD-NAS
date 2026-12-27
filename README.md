@@ -73,3 +73,9 @@ documented for it. The installer and recovery images use [BusyBox](https://busyb
 ## License
 
 Scripts and configuration in this repository: MIT. The kernel is GPL-2.0, source at the link above.
+
+## This fork
+
+- Tailscale preinstalled (logged out). After first boot: `tailscale up --netfilter-mode=off`.
+- `kernel/patches-6.18/0001-pfe-udp-checksum.patch` (UDP TX checksum fix, GPL-2.0-only) comes from [Murate72/wdmycloud-gen1-home-nas](https://github.com/Murate72/wdmycloud-gen1-home-nas).
+- Images are built by GitHub Actions (`.github/workflows/build.yml`). Not yet tested on hardware.

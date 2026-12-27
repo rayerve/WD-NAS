@@ -40,6 +40,8 @@ chk "samba: smb.conf shares /srv/data/shares, netbios off" 'cat_f /etc/samba/smb
 chk "samba: user nas in passdb"                            'ls_f /var/lib/samba/private | grep -q passdb.tdb && cat_f /etc/passwd | grep -q "^nas:.*nologin"'
 chk "samba: nmbd not enabled"                              '! wants | grep -q nmbd.service'
 chk "firewall opens 445 to private networks"               'cat_f /etc/nftables.conf | grep -q "tcp dport { 22, 80, 445, 873 }"'
+chk "tailscaled installed and enabled"                     'ls_f /usr/sbin | grep -q " tailscaled$" && wants | grep -q tailscaled.service'
+chk "firewall opens SSH/web/SMB on tailscale0"             'cat_f /etc/nftables.conf | grep -q "iifname \"tailscale0\""'
 chk "btrfs-progs installed (mkfs.btrfs)"                   'ls_f /usr/sbin | grep -q " mkfs.btrfs$" || ls_f /usr/bin | grep -q " mkfs.btrfs$"'
 chk "wdmycloud-format-data present"                         'ls_f /usr/local/sbin | grep -q wdmycloud-format-data'
 chk "timezone UTC"                                         '[ "$(cat_f /etc/timezone)" = "UTC" ]'

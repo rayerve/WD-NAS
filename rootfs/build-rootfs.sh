@@ -38,6 +38,13 @@ chroot "$R" apt-get update -q >/dev/null
 chroot "$R" env DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -q --no-install-recommends >/dev/null
 chroot "$R" env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends $APT_PKGS >/dev/null
 chroot "$R" dpkg -s $APT_PKGS samba >/dev/null
+# Tailscale from its official apt repository. The image ships logged out: no auth keys here.
+TS=https://pkgs.tailscale.com/stable/debian/trixie
+curl -fsSL "$TS.noarmor.gpg" -o "$R/usr/share/keyrings/tailscale-archive-keyring.gpg"
+curl -fsSL "$TS.tailscale-keyring.list" -o "$R/etc/apt/sources.list.d/tailscale.list"
+chroot "$R" apt-get update -q >/dev/null
+chroot "$R" env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends tailscale >/dev/null
+chroot "$R" systemctl enable tailscaled.service >/dev/null
 : > "$R/etc/resolv.conf"
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' "$R/etc/locale.gen"; chroot "$R" locale-gen >/dev/null
 echo 'LANG=en_US.UTF-8' > "$R/etc/default/locale"
