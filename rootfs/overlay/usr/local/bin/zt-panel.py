@@ -605,8 +605,20 @@ def files_page(share, rel):
 ZONES = [("America/Lima", "Perú (Lima)"), ("America/Bogota", "Colombia (Bogotá)"), ("America/Mexico_City", "México"),
          ("America/Santiago", "Chile"), ("America/Argentina/Buenos_Aires", "Argentina"), ("Europe/Madrid", "España"), ("Etc/UTC", "UTC")]
 
+LOCALTIME = os.environ.get("ZT_LOCALTIME", "/etc/localtime")
+
+def set_zone(zone):
+    target = "/usr/share/zoneinfo/" + zone
+    if not os.path.isfile(target):
+        raise Bad("El NAS no tiene esa zona horaria.")
+    if os.path.lexists(LOCALTIME + ".tmp"):
+        os.remove(LOCALTIME + ".tmp")
+    os.symlink(target, LOCALTIME + ".tmp"); os.replace(LOCALTIME + ".tmp", LOCALTIME)
+    write(os.path.join(os.path.dirname(LOCALTIME), "timezone"), zone + "\n", 0o644)
+    time.tzset()
+
 def time_section(csrf):
-    zone = run(["timedatectl", "show", "-p", "Timezone", "--value"], check=False).strip()
+    zone = os.path.realpath(LOCALTIME).split("/zoneinfo/")[-1]
     return section("Hora del NAS", "<p><b>%s</b></p>" % time.strftime("%d/%m/%Y %H:%M") + form(
         csrf, "/hora", '<select name="zone">%s</select>' % options(ZONES, zone), "Guardar zona horaria"))
 
@@ -759,7 +771,7 @@ def action(path, f, ip):
         zone = f.get("zone", "")
         if zone not in dict(ZONES):
             raise Bad("Zona horaria no válida.")
-        run(["timedatectl", "set-timezone", zone]); time.tzset()
+        set_zone(zone)
         return "/", "Zona horaria guardada."
     if path == "/tg/link":
         tg_link(f.get("token", "")); return "/alertas", "Alertas activadas. Revisa tu Telegram."
