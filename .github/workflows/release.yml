@@ -1,0 +1,22 @@
+name: release
+on:
+  push:
+    branches: [publish/**]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # publica la imagen ya compilada y verificada (./build.sh check) del commit d4b9d5e
+      - run: gh run download 52167017592 -n wdmycloud-image -D img
+      - run: |
+          cd "$(dirname "$(find img -name SHA256SUMS | head -1)")"
+          sha256sum -c SHA256SUMS
+          gh release create nas-v1.0 ./* --target d4b9d5e1c3d1c42efa8f7222fa2fc6ca0a949946 \
+            --title "NAS ZolutionsTIC 1.0" \
+            --notes "Debian 13 + Tailscale + panel (https://IP-del-NAS:8443). Cambia las claves iniciales tras instalar. Compilado del commit d4b9d5e."
